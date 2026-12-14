@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: octokit/graphql-action@f7836e89a7e5bac63911bbe9653c21147b3d9bc3 # v2.3.3
         id: enablePullRequestAutoMerge
+        continue-on-error: true
         with:
           query: |
             mutation(
@@ -47,4 +48,20 @@ jobs:
           mergemethod: ${{ inputs.mergeMethod }}
         env:
           GITHUB_TOKEN: ${{ secrets.token }}
-      - run: "echo '${{ steps.enablePullRequestAutoMerge.outputs.data }}'"
+      - if: steps.enablePullRequestAutoMerge.outcome == 'success'
+        run: "echo '${{ steps.enablePullRequestAutoMerge.outputs.data }}'"
+      # GitHub refuses to enable auto-merge when there's nothing left to wait
+      # for: the required checks already passed ("clean" or "unstable"
+      # status). Merge now instead. mergePullRequest still enforces branch
+      # protection, so this fails when a required check hasn't passed.
+      - if: steps.enablePullRequestAutoMerge.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          PULL_REQUEST_ID: ${{ inputs.pullRequestId }}
+          MERGE_METHOD: ${{ inputs.mergeMethod }}
+        run: |
+          # shellcheck disable=SC2016 # $id and $method are GraphQL variables
+          gh api graphql \
+            -f query='mutation($id: ID!, $method: PullRequestMergeMethod!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: $method}) { pullRequest { state } } }' \
+            -f id="$PULL_REQUEST_ID" \
+            -f method="$MERGE_METHOD"
