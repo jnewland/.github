@@ -52,16 +52,44 @@ jobs:
         run: "echo '${{ steps.enablePullRequestAutoMerge.outputs.data }}'"
       # GitHub refuses to enable auto-merge when there's nothing left to wait
       # for: the required checks already passed ("clean" or "unstable"
-      # status). Merge now instead. mergePullRequest still enforces branch
-      # protection, so this fails when a required check hasn't passed.
+      # status). Finish the job auto-merge would have done instead: add the PR
+      # to the base branch's merge queue if it has one, so it isn't merged
+      # around the queue, and merge it otherwise. Both enforce branch
+      # protection, so they fail when a required check hasn't passed.
       - if: steps.enablePullRequestAutoMerge.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.token }}
           PULL_REQUEST_ID: ${{ inputs.pullRequestId }}
           MERGE_METHOD: ${{ inputs.mergeMethod }}
         run: |
-          # shellcheck disable=SC2016 # $id and $method are GraphQL variables
-          gh api graphql \
-            -f query='mutation($id: ID!, $method: PullRequestMergeMethod!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: $method}) { pullRequest { state } } }' \
+          # shellcheck disable=SC2016 # $id, $owner etc. are GraphQL variables
+          read -r state queued owner repo base < <(gh api graphql \
+            -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { state isInMergeQueue baseRefName repository { owner { login } name } } } }' \
             -f id="$PULL_REQUEST_ID" \
-            -f method="$MERGE_METHOD"
+            --jq '.data.node | "\(.state) \(.isInMergeQueue) \(.repository.owner.login) \(.repository.name) \(.baseRefName)"')
+
+          if [ "$state" = "MERGED" ] || [ "$queued" = "true" ]; then
+            echo "Already merged or in the merge queue"
+            exit 0
+          fi
+
+          # shellcheck disable=SC2016
+          merge_queue=$(gh api graphql \
+            -f query='query($owner: String!, $repo: String!, $base: String!) { repository(owner: $owner, name: $repo) { mergeQueue(branch: $base) { id } } }' \
+            -f owner="$owner" -f repo="$repo" -f base="$base" \
+            --jq '.data.repository.mergeQueue.id // empty')
+
+          if [ -n "$merge_queue" ]; then
+            echo "Adding the PR to $base's merge queue"
+            # shellcheck disable=SC2016
+            gh api graphql \
+              -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { position } } }' \
+              -f id="$PULL_REQUEST_ID"
+          else
+            echo "Merging the PR"
+            # shellcheck disable=SC2016
+            gh api graphql \
+              -f query='mutation($id: ID!, $method: PullRequestMergeMethod!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: $method}) { pullRequest { state } } }' \
+              -f id="$PULL_REQUEST_ID" \
+              -f method="$MERGE_METHOD"
+          fi
